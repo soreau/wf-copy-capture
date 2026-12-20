@@ -22,6 +22,8 @@
  * SOFTWARE.
  */
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <wayfire/plugin.hpp>
 #include <wayfire/scene-render.hpp>
@@ -67,10 +69,11 @@ class copy_capture_instance
     wayfire_view selected_view    = nullptr;
     wl_resource *session_resource = nullptr;
     bool render_cursors = false;
-    bool event_looping  = false;
+    wl_event_source *frame_timer = nullptr;
+    bool frame_pending = false;
     wf::auxilliary_buffer_t dst;
     bool frame_fail = false;
-    int64_t last_time;
+    int64_t last_time = 0;
 
     copy_capture_instance()
     {}
@@ -287,8 +290,21 @@ class copy_capture_instance
         return &toplevel_source;
     }
 
+    void cancel_frame_timer()
+    {
+        if (frame_timer)
+        {
+            wl_event_source_remove(frame_timer);
+            frame_timer = nullptr;
+        }
+
+        frame_pending = false;
+    }
+
     void deactivate()
     {
+        cancel_frame_timer();
+
         if (!selected_view)
         {
             return;
@@ -404,58 +420,90 @@ static void source_stop(struct wlr_ext_image_capture_source_v1 *source)
     plugin->sessions.erase(source);
 }
 
-static void source_request_frame(struct wlr_ext_image_capture_source_v1 *source,
-    bool schedule_frame)
+static int source_frame_timer(void *data)
 {
+    auto source = static_cast<wlr_ext_image_capture_source_v1*>(data);
     plugin = (wf::copy_capture::copy_capture_plugin*)plugin_ptr;
-    if (!plugin || !plugin->sessions[source])
+    if (!plugin)
     {
-        return;
+        return 0;
     }
 
-    if (plugin->sessions[source]->event_looping)
+    auto it = plugin->sessions.find(source);
+    if ((it == plugin->sessions.end()) || !it->second)
     {
-        return;
+        return 0;
     }
 
-    plugin->sessions[source]->event_looping = true;
-    auto last_time  = plugin->sessions[source]->last_time;
-    int64_t elapsed = wf::get_current_time() - last_time;
-    auto ms = 1000 / plugin->sessions[source]->max_fps;
-    while (elapsed < ms)
+    auto& session = *it->second;
+    session.frame_pending = false;
+    if (!session.session_resource)
     {
-        if (!plugin->sessions[source])
-        {
-            return;
-        }
-
-        wl_event_loop_dispatch(wf::get_core().ev_loop, ms);
-        wl_display_flush_clients(wf::get_core().display);
-        elapsed = wf::get_current_time() - last_time;
+        return 0;
     }
 
-    if ((plugin->sessions.find(source) == plugin->sessions.end()) ||
-        !plugin->sessions[source]->session_resource)
+    session.last_time = wf::get_current_time();
+    if (!session.frame_fail)
     {
-        return;
-    }
-
-    plugin->sessions[source]->event_looping = false;
-    plugin->sessions[source]->last_time     = wf::get_current_time();
-
-    if (!plugin->sessions[source]->frame_fail)
-    {
-        plugin->sessions[source]->view_snapshot();
+        session.view_snapshot();
     }
 
     wf::region_t damage = wf::region_t{wf::geometry_t{0, 0,
-            double(plugin->sessions[source]->toplevel_source.width),
-            double(plugin->sessions[source]->toplevel_source.height)}};
+            double(session.toplevel_source.width),
+            double(session.toplevel_source.height)}};
     wlr_ext_image_capture_source_v1_frame_event frame_event
     {
         .damage = damage.to_pixman(),
     };
-    wl_signal_emit_mutable(&plugin->sessions[source]->toplevel_source.events.frame, &frame_event);
+    wl_signal_emit_mutable(&session.toplevel_source.events.frame, &frame_event);
+    return 0;
+}
+
+static void source_request_frame(struct wlr_ext_image_capture_source_v1 *source,
+    bool schedule_frame)
+{
+    plugin = (wf::copy_capture::copy_capture_plugin*)plugin_ptr;
+    if (!plugin)
+    {
+        return;
+    }
+
+    auto it = plugin->sessions.find(source);
+    if ((it == plugin->sessions.end()) || !it->second)
+    {
+        return;
+    }
+
+    auto& session = *it->second;
+    if (!session.session_resource || session.frame_pending)
+    {
+        return;
+    }
+
+    if (!session.frame_timer)
+    {
+        session.frame_timer = wl_event_loop_add_timer(wf::get_core().ev_loop,
+            source_frame_timer, source);
+        if (!session.frame_timer)
+        {
+            LOGE("Failed to create copy-capture frame timer.");
+            return;
+        }
+    }
+
+    const double fps = std::max(1.0, double(session.max_fps));
+    const double interval_ms = 1000.0 / fps;
+    const int64_t elapsed = wf::get_current_time() - session.last_time;
+    // A zero timeout disarms a Wayland timer. Always defer capture so this
+    // callback never needs to dispatch the compositor's event loop itself.
+    const int delay = static_cast<int>(std::ceil(std::max(1.0, interval_ms - elapsed)));
+    if (wl_event_source_timer_update(session.frame_timer, delay) < 0)
+    {
+        LOGE("Failed to arm copy-capture frame timer.");
+        return;
+    }
+
+    session.frame_pending = true;
 }
 
 static void source_copy_frame(struct wlr_ext_image_capture_source_v1 *source,
